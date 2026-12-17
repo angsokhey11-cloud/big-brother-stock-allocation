@@ -223,6 +223,43 @@ async function refresh(){
 }
 
 function clearForm(){selected={};editing=null;['sourceBatch','salesman','driver1','driver2','location'].forEach(id=>$(id).value='');$('date').value=today();renderLines();showSource()}
+
+/* One in-flight save, with a stable report ID if the network result is uncertain. */
+let bbPrefillSaving=false,bbPendingPrefill=null;
+function bbPrefillFingerprint(record){
+ const {id,created,returnAt,...body}=record;
+ return JSON.stringify(body);
+}
+function bbPreparePrefill(record){
+ if(bbPendingPrefill){
+  if(bbPendingPrefill.editing!==editing||bbPrefillFingerprint(bbPendingPrefill.record)!==bbPrefillFingerprint(record))
+   throw Error('Previous save was not confirmed. Restore its quantities and retry the same report, or check the shared list before explicitly clearing the draft.');
+  return bbPendingPrefill.record;
+ }
+ bbPendingPrefill={editing,record};
+ return record;
+}
+function bbClearUnconfirmed(){
+ if(!bbPendingPrefill)return true;
+ if(!confirm('The previous save result is unconfirmed. Check the shared prefill list first. Discard this local retry reference and clear the form anyway?'))return false;
+ bbPendingPrefill=null;return true;
+}
+async function bbRunPrefillSave(work){
+ if(bbPrefillSaving)return;
+ bbPrefillSaving=true;
+ const button=$('save'),label=button.textContent;
+ const locked=["transfer","refresh","tabTransfer","tabHistory"].map($).filter(Boolean).map(el=>[el,el.inert,el.disabled]);
+ try{
+  button.disabled=true;button.textContent='Saving…';
+  for(const [el] of locked){el.inert=true;if('disabled' in el)el.disabled=true;}
+  await work();
+ }catch(error){alert(error.message||String(error));}
+ finally{
+  for(const [el,inert,disabled] of locked){el.inert=inert;if('disabled' in el)el.disabled=disabled;}
+  button.disabled=false;button.textContent=bbPendingPrefill?'Retry Save':label==='Retry Save'?'Save':label;
+  bbPrefillSaving=false;
+ }
+}
 async function save(){
   const b=sourceBatch();if(!b)return alert('Select a Source Open Batch.');
   const salesman=$('salesman').value,driver1=$('driver1').value,driver2=$('driver2').value,location=$('location').value,date=$('date').value;
@@ -232,10 +269,10 @@ async function save(){
   for(const [code,v] of Object.entries(selected)){const src=srcRows.find(x=>str(x.productCode)===code),qty=lineTotal(code,v);if(!(qty>0))continue;if(qty>physical(src)+.000001)return alert((productFor(code)?.name||code)+' exceeds Source Batch remaining Qty.');const u=units.get(code);items.push({code,name:productFor(code)?.name||src?.productName||code,qty,boxes:num(v.boxes),pcs:num(v.pcs),sellingUnit:u?.name||'',baseQty:u?.baseQty||1})}
   if(!items.length)return alert('Add at least one transfer product with Qty.');
   const list=local(),old=list.find(x=>x.id===editing),sales=staff.find(x=>x.id===salesman),d1=staff.find(x=>x.id===driver1),d2=staff.find(x=>x.id===driver2),loc=locations.find(x=>x.id===location);
-  const record={id:editing||'BT-'+Date.now(),created:old?.created||new Date().toISOString(),status:'Pending',sourceBatchId:b.batchId,sourceLocationCode:b.locationCode,sourceLocationName:b.locationName||b.locationCode,sourceSalesmanName:b.salesmanName||'',controllerName:profile?.staff?.staffName||'',salesmanName:sales?.name||salesman,driver1Name:d1?.name||driver1,driver2Name:d2?.name||'',locationName:loc?.name||location,fields:{controller:profile?.staff?.staffId||'',sourceBatchId:b.batchId,date,location,salesman,driver1,driver2},items};
-  try{await shared('save',record)}catch(e){return alert('Shared Batch Transfer was NOT updated: '+e.message)}
+  let record={id:editing||'BT-'+Date.now(),created:old?.created||new Date().toISOString(),status:'Pending',sourceBatchId:b.batchId,sourceLocationCode:b.locationCode,sourceLocationName:b.locationName||b.locationCode,sourceSalesmanName:b.salesmanName||'',controllerName:profile?.staff?.staffName||'',salesmanName:sales?.name||salesman,driver1Name:d1?.name||driver1,driver2Name:d2?.name||'',locationName:loc?.name||location,fields:{controller:profile?.staff?.staffId||'',sourceBatchId:b.batchId,date,location,salesman,driver1,driver2},items};
+  record=bbPreparePrefill(record);try{await shared('save',record)}catch(e){return alert('Save result not confirmed: '+e.message+'. Retry the same report.')}
   try{localStorage.setItem(STORE,JSON.stringify([record,...list.filter(x=>x.id!==record.id)]))}catch(e){return alert('Shared prefill saved but local history failed: '+e.message)}
-  selected={};editing=null;renderLines();alert('Batch Transfer prefill saved. No stock was moved.');showHistory();
+  bbPendingPrefill=null;selected={};editing=null;renderLines();alert('Batch Transfer prefill saved. No stock was moved.');showHistory();
 }
 function showTransfer(){$('transfer').classList.remove('hidden');$('history').classList.add('hidden');$('tabTransfer').classList.add('primary');$('tabHistory').classList.remove('primary')}
 function showHistory(){
@@ -243,11 +280,11 @@ function showHistory(){
   const list=local();$('records').innerHTML=list.map(r=>'<div class="history-item"><b>'+esc(r.id)+'</b> · '+esc(r.sourceBatchId)+' → New Batch<p>'+esc(r.sourceLocationName||r.sourceLocationCode)+' · To '+esc(r.salesmanName)+' · '+esc(r.locationName)+' · '+r.items.length+' products</p><div class="row"><button data-id="'+esc(r.id)+'" data-action="edit">Edit</button><button data-id="'+esc(r.id)+'" data-action="copy">Copy Report</button><button data-id="'+esc(r.id)+'" data-action="delete">Delete</button></div></div>').join('')||'<div class="empty">No saved Batch Transfer history on this device.</div>';
   $('records').querySelectorAll('button').forEach(btn=>btn.onclick=async()=>{const r=list.find(x=>x.id===btn.dataset.id);if(!r)return;if(btn.dataset.action==='copy'){const text=['🔀 BIG BROTHER — BATCH TRANSFER','Source: '+r.sourceBatchId,'To Salesman: '+r.salesmanName,'Driver 1: '+r.driver1Name+(r.driver2Name?' · Driver 2: '+r.driver2Name:''),'Location: '+r.locationName,'Date: '+r.fields.date,'',...r.items.map((x,i)=>(i+1)+'. '+x.name+': '+x.qty)].join('\n');try{await navigator.clipboard.writeText(text);alert('Report copied!')}catch{prompt('Copy report:',text)}}
     if(btn.dataset.action==='delete'&&confirm('Delete this local history and pending shared Batch Transfer prefill?')){try{await shared('remove',r)}catch(e){return alert(e.message)}localStorage.setItem(STORE,JSON.stringify(list.filter(x=>x.id!==r.id)));showHistory()}
-    if(btn.dataset.action==='edit'){const b=batches.find(x=>x.batchId===r.sourceBatchId);if(!b)return alert('Source Batch is not currently open or accessible.');editing=r.id;showTransfer();$('sourceBatch').value=r.sourceBatchId;showSource();$('date').value=r.fields.date||today();$('location').value=r.fields.location||'';$('salesman').value=r.fields.salesman||'';$('driver1').value=r.fields.driver1||'';$('driver2').value=r.fields.driver2||'';selected=Object.fromEntries((r.items||[]).map(x=>[x.code,{boxes:num(x.boxes),pcs:num(x.pcs??x.qty)}]));for(const x of r.items||[])loadUnit(x.code);renderLines()}
+    if(btn.dataset.action==='edit'){if(bbPendingPrefill)return alert('Resolve the unconfirmed save first.');const b=batches.find(x=>x.batchId===r.sourceBatchId);if(!b)return alert('Source Batch is not currently open or accessible.');editing=r.id;showTransfer();$('sourceBatch').value=r.sourceBatchId;showSource();$('date').value=r.fields.date||today();$('location').value=r.fields.location||'';$('salesman').value=r.fields.salesman||'';$('driver1').value=r.fields.driver1||'';$('driver2').value=r.fields.driver2||'';selected=Object.fromEntries((r.items||[]).map(x=>[x.code,{boxes:num(x.boxes),pcs:num(x.pcs??x.qty)}]));for(const x of r.items||[])loadUnit(x.code);renderLines()}
   });
 }
 
-$('date').value=today();$('refresh').onclick=refresh;$('sourceBatch').onchange=showSource;$('add').onclick=()=>{if(!sourceBatch())return alert('Select Source Open Batch first.');$('search').value='';renderPicker();$('picker').classList.remove('hidden')};$('closePicker').onclick=()=>$('picker').classList.add('hidden');$('picker').onclick=e=>{if(e.target===$('picker'))$('picker').classList.add('hidden')};$('search').oninput=renderPicker;$('clear').onclick=()=>{if(confirm('Clear current Batch Transfer?'))clearForm()};$('save').onclick=save;$('tabTransfer').onclick=showTransfer;$('tabHistory').onclick=showHistory;
+$('date').value=today();$('refresh').onclick=refresh;$('sourceBatch').onchange=showSource;$('add').onclick=()=>{if(!sourceBatch())return alert('Select Source Open Batch first.');$('search').value='';renderPicker();$('picker').classList.remove('hidden')};$('closePicker').onclick=()=>$('picker').classList.add('hidden');$('picker').onclick=e=>{if(e.target===$('picker'))$('picker').classList.add('hidden')};$('search').oninput=renderPicker;$('clear').onclick=()=>{if(confirm('Clear current Batch Transfer?')&&bbClearUnconfirmed())clearForm()};$('save').onclick=()=>bbRunPrefillSave(save);$('tabTransfer').onclick=showTransfer;$('tabHistory').onclick=showHistory;
 refresh();
 })();
 </script>
